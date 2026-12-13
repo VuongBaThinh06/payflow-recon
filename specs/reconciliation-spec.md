@@ -70,13 +70,13 @@ Throw `RangeError` (message names the offending parameter, never echoes other da
 ### API
 
 ```ts
-export type IdempotencyStatus = 'PROCESSING' | 'COMPLETED' | 'FAILED';
+export type IdempotencyStatus = 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'UNRECOVERABLE';
 
 export interface IdempotencyRecord<T> {
   key: string;
   status: IdempotencyStatus;
   result?: T;          // set when COMPLETED
-  errorMessage?: string; // set when FAILED (sanitized, no secrets)
+  errorMessage?: string; // set when FAILED or UNRECOVERABLE (sanitized, no secrets)
   updatedAt: number;   // epoch ms from injected clock
 }
 
@@ -84,22 +84,32 @@ export class IdempotencyConflictError extends Error {
   readonly statusCode = 409;
 }
 
+export class IdempotencyUnrecoverableError extends Error {
+  readonly statusCode = 500;
+}
+
 export class IdempotencyStore {
   constructor(options?: { now?: () => number });
   get<T>(key: string): IdempotencyRecord<T> | undefined;
-  executeIdempotent<T>(key: string, operation: () => Promise<T>): Promise<T>;
+  executeIdempotent<T>(key: string, operation: (idempotencyKey: string) => Promise<T>): Promise<T>;
 }
 ```
 
 Initial implementation is in-memory (`Map`). The interface must not preclude a later persistent backend with an atomic compare-and-set.
+
+> **Not production-ready (v1):** the in-memory store loses every record (including `COMPLETED` and `UNRECOVERABLE`) on process restart or across instances, after which a duplicate request would run `operation` again. A persistent, shared store with atomic compare-and-set is **required** before production use.
 
 ### State machine
 
 ```
 (absent) ──claim──▶ PROCESSING ──success──▶ COMPLETED
                         │
+                        ├──success, result not cloneable──▶ UNRECOVERABLE   (terminal)
+                        │
                         └──throw──▶ FAILED ──claim (retry)──▶ PROCESSING
 ```
+
+`COMPLETED` and `UNRECOVERABLE` are terminal: `operation` never runs again for that key. `UNRECOVERABLE` means `operation` **succeeded** (its side effect, e.g. a charge, happened) but its result could not be stored for replay. Re-running it would duplicate the side effect, so the key is never retried; recovery is a manual/operational action outside this store.
 
 ### Behavior of `executeIdempotent(key, operation)`
 
@@ -109,9 +119,19 @@ Initial implementation is in-memory (`Map`). The interface must not preclude a l
    - **absent** → set `PROCESSING`, run `operation`.
    - **PROCESSING** → throw `IdempotencyConflictError` (HTTP 409). Do not run `operation`.
    - **COMPLETED** → return the stored `result` without running `operation`.
-   - **FAILED** → treat as retryable: set `PROCESSING` and run `operation` again.
+   - **FAILED** → treat as retryable: set `PROCESSING` and run `operation` again. This is only safe because of rule 3a.
+   - **UNRECOVERABLE** → throw `IdempotencyUnrecoverableError` (HTTP 500). Do not run `operation`.
+3a. **Key forwarding (caller contract)**: `operation` is invoked as `operation(key)` with the exact validated `key` string (not trimmed or otherwise altered), on the first run and on every retry after `FAILED`. `operation` **must** forward this key to the upstream gateway's idempotency mechanism (e.g. an `Idempotency-Key` header) for every side-effecting call.
+   - Why: a thrown error does not prove the side effect didn't happen (e.g. a 504 after the gateway charged). Re-running `operation` after `FAILED` is safe only because the gateway deduplicates on the same key and returns the original outcome instead of charging again.
+   - An upstream that offers no idempotency mechanism must not be wrapped by `executeIdempotent` as-is; the store alone cannot make its retries safe.
 4. On success → store `COMPLETED` with `result`, return it.
+   - **Result isolation**: the stored `result` is a `structuredClone` of the operation's value. The first caller, every COMPLETED replay, and every `get()` each receive a fresh `structuredClone` of the stored value, so every caller gets an identical plain-data copy (class instances become plain objects on every call, not just replays) and no caller can mutate the cached result.
+   - `operation` must resolve to a structured-cloneable value (no functions, symbols, or DOM nodes; class instances come back as plain objects). If cloning fails after `operation` succeeded, the record is stored as **`UNRECOVERABLE`** (no `result`; `errorMessage` is the fixed string `Operation succeeded but its result could not be stored`) and the call rejects with `IdempotencyUnrecoverableError`, including for the first caller, so the programming error surfaces immediately. The clone error is not attached or stored: its message can echo the value being cloned.
+   - `IdempotencyUnrecoverableError`'s message states that the operation completed and must not be retried, and must not echo the key or the result. A 500 is not retried by `executeWithRetry` (§3).
 5. On throw → store `FAILED` with a sanitized `errorMessage`, then rethrow the original error. A key must never remain stuck in `PROCESSING` after `operation` settles.
+   - **Sanitized** means the stored message never includes the thrown error's `message`, `stack`, or other properties (they may carry PAN, secrets, or request data). It is `Operation failed (<ErrorName>)` when the thrown value is an `Error` whose `name` is a string matching `/^[A-Za-z][A-Za-z_]{0,58}Error$/` (letters and underscores only, no digits, ending in `Error`, e.g. `TypeError`, `GatewayTimeoutError`). In every other case, including plain `Error`, non-`Error` throws, and names containing digits or key-like text, it is exactly `Operation failed`. The caller still receives the original error via the rethrow.
+6. `IdempotencyConflictError`'s message must not echo the idempotency key.
+7. **Timestamps**: the COMPLETED/FAILED/UNRECOVERABLE `updatedAt` is read from the injected clock; if the clock throws, it falls back to the claim's `updatedAt`. A throwing clock must never leave a key in `PROCESSING` or replace the operation's result/error. (If the clock throws while claiming, nothing is claimed and the call rejects with the clock's error.)
 
 ### Required tests
 
@@ -120,6 +140,9 @@ Initial implementation is in-memory (`Map`). The interface must not preclude a l
 - **Concurrent duplicate**: start two calls with the same key without awaiting the first; the second rejects with `IdempotencyConflictError` (`statusCode === 409`) and the operation ran once.
 - Different keys run independently and concurrently.
 - Failure: record becomes `FAILED`, error is rethrown; a subsequent call with the same key re-runs the operation and can reach `COMPLETED`.
+- `operation` receives the exact `key` argument, on the first run and on a retry after `FAILED`.
+- The first caller and replays receive equal, distinct copies of the result.
+- Non-cloneable result: record becomes `UNRECOVERABLE`, first and every later call reject with `IdempotencyUnrecoverableError` (500), and the operation ran exactly once.
 - Empty key is rejected.
 
 ---

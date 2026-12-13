@@ -11,3 +11,21 @@ export interface FeeSplit {
   platformFeeCents: number;
   merchantNetCents: number;
 }
+
+/**
+ * Lifecycle of an idempotency key (spec §2).
+ * COMPLETED and UNRECOVERABLE are terminal: the operation never runs again.
+ * UNRECOVERABLE = the operation succeeded but its result could not be stored.
+ */
+export type IdempotencyStatus = 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'UNRECOVERABLE';
+
+export interface IdempotencyRecord<T> {
+  key: string;
+  status: IdempotencyStatus;
+  /** Set when COMPLETED. */
+  result?: T;
+  /** Set when FAILED or UNRECOVERABLE. Sanitized: never contains the original error's message. */
+  errorMessage?: string;
+  /** Epoch ms from the injected clock. */
+  updatedAt: number;
+}
