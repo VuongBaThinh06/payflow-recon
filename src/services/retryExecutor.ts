@@ -105,6 +105,46 @@ function requireFunction(name: string, value: unknown): void {
   }
 }
 
+interface ResolvedRetryOptions {
+  maxAttempts: number;
+  baseDelayMs: number;
+  maxDelayMs: number;
+  random: () => number;
+  sleep: (ms: number) => Promise<void>;
+}
+
+/** Apply defaults and validate everything except idempotencyKey (spec §3 rule 6). */
+function resolveRetryOptions(options: Omit<RetryOptions, 'idempotencyKey'>): ResolvedRetryOptions {
+  const resolved: ResolvedRetryOptions = {
+    maxAttempts: options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+    baseDelayMs: options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS,
+    maxDelayMs: options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS,
+    random: options.random ?? Math.random,
+    sleep: options.sleep ?? defaultSleep,
+  };
+  requireSafeIntegerInRange('maxAttempts', resolved.maxAttempts, 1, MAX_ATTEMPTS_LIMIT);
+  requireSafeIntegerInRange('baseDelayMs', resolved.baseDelayMs, 0, Number.MAX_SAFE_INTEGER);
+  requireSafeIntegerInRange('maxDelayMs', resolved.maxDelayMs, 0, MAX_DELAY_MS_LIMIT);
+  requireFunction('random', resolved.random);
+  requireFunction('sleep', resolved.sleep);
+  return resolved;
+}
+
+/**
+ * Validate retry options (everything except idempotencyKey) with exactly the
+ * rules executeWithRetry applies, so callers can reject bad config at startup
+ * instead of failing every call. `undefined` (all defaults) is valid.
+ *
+ * @throws TypeError / RangeError naming the option; never echoes values.
+ */
+export function validateRetryOptions(options?: Omit<RetryOptions, 'idempotencyKey'>): void {
+  if (options === undefined) return;
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw new TypeError('retry options must be an object');
+  }
+  resolveRetryOptions(options);
+}
+
 /**
  * Run `fn(attempt, idempotencyKey)` (attempt starts at 1), retrying transient
  * failures. The same `idempotencyKey` is passed on every attempt.
@@ -127,17 +167,7 @@ export async function executeWithRetry<T>(
   if (typeof idempotencyKey !== 'string' || idempotencyKey.trim() === '') {
     throw new TypeError('idempotencyKey must be a non-empty string'); // never echo the key
   }
-  const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
-  const baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
-  const maxDelayMs = options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
-  const random = options.random ?? Math.random;
-  const sleep = options.sleep ?? defaultSleep;
-
-  requireSafeIntegerInRange('maxAttempts', maxAttempts, 1, MAX_ATTEMPTS_LIMIT);
-  requireSafeIntegerInRange('baseDelayMs', baseDelayMs, 0, Number.MAX_SAFE_INTEGER);
-  requireSafeIntegerInRange('maxDelayMs', maxDelayMs, 0, MAX_DELAY_MS_LIMIT);
-  requireFunction('random', random);
-  requireFunction('sleep', sleep);
+  const { maxAttempts, baseDelayMs, maxDelayMs, random, sleep } = resolveRetryOptions(options);
 
   for (let attempt = 1; ; attempt++) {
     try {

@@ -167,6 +167,10 @@ export interface RetryOptions {
 
 export const RETRYABLE_STATUS_CODES: ReadonlySet<number>; // {429, 502, 503, 504}, immutable at runtime
 
+// Validates everything except idempotencyKey, with exactly the rules executeWithRetry applies (rule 6),
+// so callers can reject bad config at startup instead of on every call. Throws TypeError/RangeError.
+export function validateRetryOptions(options?: Omit<RetryOptions, 'idempotencyKey'>): void;
+
 export function executeWithRetry<T>(
   fn: (attempt: number, idempotencyKey: string) => Promise<T>,
   options: RetryOptions,
@@ -294,7 +298,155 @@ export function reconcileBatches(ledger: TransactionRecord[], gateway: Transacti
 
 ---
 
+## Section 5 — `src/api/webhookHandler.ts` + `src/index.ts` (HTTP layer)
+
+Built on `node:http` and `node:crypto` only; no framework dependencies. All collaborators (store, upstream recorder, retry `sleep`/`random`) are injected so the layer is testable over real HTTP without real timers or network.
+
+### API
+
+```ts
+export interface PaymentRecorder {
+  // Side-effecting upstream call (e.g. ledger/gateway write). MUST forward idempotencyKey upstream (§2 rule 3a).
+  recordPayment(payment: RecordedPayment, idempotencyKey: string): Promise<{ recordId: string }>;
+}
+
+export interface RecordedPayment {
+  eventId: string;
+  transactionId: string;
+  currency: string;
+  totalCents: number;
+  platformFeeCents: number;
+  merchantNetCents: number;
+}
+
+export interface AppConfig {
+  webhookSecret: string;      // HMAC-SHA256 key for webhooks; >= 32 characters
+  reconcileApiToken: string;  // bearer token for POST /reconcile; >= 32 characters
+  platformFeeBps: number;     // integer 0..10000, server-side config (never taken from the payload)
+  recorder: PaymentRecorder;
+  store?: IdempotencyStore;   // default: new in-memory store
+  retry?: Omit<RetryOptions, 'idempotencyKey'>; // idempotencyKey is always the eventId
+  onEvent?: (event: FailureEvent) => void;      // sanitized operator alerts; default no-op
+}
+
+export interface FailureEvent {
+  code: 'unrecoverable' | 'internal_error' | 'upstream_failure';
+  eventId: string;  // the validated webhook eventId
+  status: number;   // the HTTP status returned (500 or 502)
+}
+
+export function createApp(config: AppConfig): (req: IncomingMessage, res: ServerResponse) => void;
+```
+
+`createApp` validates the whole config **at startup** and throws (`TypeError`/`RangeError`, naming the option, never echoing values) on:
+
+- a missing or short secret or token, an invalid `platformFeeBps`, or a missing recorder;
+- a `retry` value that `validateRetryOptions` (§3) rejects, e.g. `maxAttempts: 50` or a non-function `sleep`. A bad retry config must fail the deploy, not every request;
+- an `onEvent` that is present but not a function.
+
+### Routes
+
+| Method & path | Auth | Purpose |
+|---|---|---|
+| `POST /webhooks/payment` | `X-Webhook-Signature` HMAC | Process one payment event |
+| `POST /reconcile` | `Authorization: Bearer <reconcileApiToken>` | Run `reconcileBatches` |
+
+Any other path → 404. A known path with a method other than POST → 405 (with `Allow: POST`).
+
+### Common request/response rules
+
+1. The body is read as raw bytes with a hard cap of **1 MiB**. A larger body → 413 `payload_too_large`, enforced in two places, before any authentication:
+   - **Early**: if `Content-Length` declares more than the cap, reject immediately without reading the body.
+   - **Streaming** (chunked or understated length): as soon as the running total exceeds the cap, stop reading; nothing past the cap is buffered.
+
+   A 413 is sent, then the server does a **bounded lingering close**: it reads and **discards** upload bytes for at most 1 s or 8 MiB, whichever comes first, and buffers nothing.
+   - If the upload finishes within that bound, the client has a clean 413 and the connection stays usable.
+   - If the bound is exceeded, the request stream is **destroyed**, so an abusive upload cannot keep the connection busy.
+   - Destroying immediately (or sending `Connection: close`, which makes Node call `socket.destroySoon()` as soon as the response is written) is not an option: closing a socket that still has unread upload bytes in the kernel buffer makes TCP send a RST, and the client then sees `ECONNRESET` instead of the 413. This was observed intermittently with Node's `fetch`.
+
+   Body bytes are verified and parsed exactly once.
+2. Every response is JSON with `Content-Type: application/json; charset=utf-8` and `Cache-Control: no-store`. An error body is `{ "error": { "code": string, "message": string } }`.
+3. Responses and error messages never contain secrets, tokens, signatures (expected or received), stack traces, raw request bodies, or payload values. Validation messages name the field only. Reconciler messages pass through, since they are already sanitized per §4 rule 13.
+4. **Telemetry, not logging**: the layer writes no logs itself. On the three webhook failure paths that need operator attention (`unrecoverable`, `internal_error`, `upstream_failure`), it calls `onEvent({ code, eventId, status })`, and nothing else.
+   - The event never contains amounts, payload fields, secrets, signatures, or error messages.
+   - It fires only once the `eventId` is known (after signature and payload validation). Earlier failures, and `/reconcile` failures, have no `eventId` and are not reported.
+   - `onEvent` is called before the response is sent. If it throws, the error is swallowed: telemetry can never change the HTTP response.
+   - `src/index.ts` wires it to one structured JSON line on stderr.
+
+### `POST /webhooks/payment`
+
+**Order of checks** (first failure wins):
+
+1. Body size → 413 `payload_too_large`.
+2. **Signature** → 401 `invalid_signature` (same response for missing, malformed, and wrong):
+   - The header format is `X-Webhook-Signature: sha256=<64 hex chars>` (hex is case-insensitive). Anything else is rejected before any comparison.
+   - The expected value is `HMAC-SHA256(webhookSecret, rawBodyBytes)`. The comparison uses `crypto.timingSafeEqual` on the two 32-byte digests; the format check guarantees equal lengths, so `timingSafeEqual` never throws.
+   - The signature is verified over the **raw bytes before JSON parsing**: a re-serialized body would not match.
+3. **JSON parse** → 422 `invalid_payload`.
+4. **Schema** → 422 `invalid_payload`, naming the first invalid field. The payload is `{ eventId, type, data: { transactionId, amountCents, currency } }`:
+   - `eventId` and `data.transactionId` are non-empty strings, ≤ 255 characters, not whitespace-only.
+   - `type` must be `"payment.succeeded"` (other types → 422 `unsupported_event_type`).
+   - `data.amountCents` is a non-negative safe integer.
+   - `data.currency` matches `/^[A-Z]{3}$/`.
+   - Unknown fields are ignored and never echoed.
+5. The fee split is `calculateFeeSplit(amountCents, platformFeeBps)` (§1), using the **server-configured** rate. Payload-supplied fees are not accepted.
+6. **Idempotent processing** with key = `eventId`:
+   `store.executeIdempotent(eventId, (key) => executeWithRetry((attempt, k) => recorder.recordPayment(payment, k), { ...retry, idempotencyKey: key }))`
+   The result stored and returned is the response body below.
+
+**Responses:**
+
+| Outcome | Status | Body |
+|---|---|---|
+| Processed | 200 | `{ eventId, transactionId, currency, totalCents, platformFeeCents, merchantNetCents, platformFeeBps, recordId }` |
+| Replay of a COMPLETED event | 200 | Identical body (from the store), plus header `Idempotent-Replayed: true` |
+| Duplicate while PROCESSING | 409 | `conflict` |
+| UNRECOVERABLE (§2) | 500 | `unrecoverable`: processed but not replayable; do not retry, reconcile manually |
+| Recorder failed after retries (key is now FAILED, retryable) | 502 | `upstream_failure` (generic message; upstream error details not echoed) |
+| Anything unexpected | 500 | `internal_error` |
+
+**502 vs 500 is decided by error identity.** The handler wraps `recorder.recordPayment` and remembers the last error *it* threw. `executeWithRetry` and `executeIdempotent` both rethrow that error unchanged, so `upstream_failure` applies only when the error reaching the handler **is** that recorder error.
+
+Everything else is `internal_error` (500):
+- a clock failure while claiming;
+- a `random()` misbehavior `RangeError` (even though its `cause` is a recorder error);
+- a malformed recorder receipt;
+- any other bug.
+
+`onEvent` fires for `unrecoverable`, `upstream_failure`, and webhook `internal_error`.
+
+`Idempotent-Replayed` is decided by `store.get(eventId)` immediately before `executeIdempotent`, in the same synchronous tick as the claim, so it cannot race.
+
+### `POST /reconcile`
+
+1. Body size → 413.
+2. `Authorization: Bearer <token>` → 401 `unauthorized` if missing or wrong. The comparison is timing-safe: the SHA-256 digests of the presented and configured tokens are compared with `timingSafeEqual`, so the token length is not leaked either.
+3. JSON parse → 422. The body must be an object `{ ledger, gateway }`.
+4. `reconcileBatches(ledger, gateway)`: any error it throws → 422 `reconciliation_rejected` with its (sanitized) message. Success → 200 with the report.
+
+### `src/index.ts`
+
+Reads `WEBHOOK_SECRET`, `RECONCILE_API_TOKEN`, `PLATFORM_FEE_BPS` (required) and `PORT` (default `3000`) from the environment. A missing or invalid variable → exit with a message naming the variable only. `loadConfigFromEnv(env)` is exported for tests; the server starts only when the file is run directly. The default recorder is an **in-memory placeholder** that deduplicates by idempotency key; a real ledger/gateway client must replace it before production (as must the in-memory store, §2).
+
+### Required tests (`tests/webhook.test.ts`, real HTTP on an ephemeral port)
+
+- Valid signature → 200; missing, malformed, wrong-secret, and tampered-body signatures → 401 with no secret or signature in the response; bad signature + bad JSON → 401 (signature first).
+- Invalid JSON / schema / unsupported type → 422 naming the field, without echoing values; oversize body → 413.
+- Replayed event → 200 with identical body, `Idempotent-Replayed: true`, recorder called once.
+- Concurrent duplicate while in flight → 409; the first then completes 200.
+- Transient upstream 503s → retried with the same key → 200. Exhausted retries → 502, then a resend recovers.
+- UNRECOVERABLE → 500 on first and every later attempt, recorder called once.
+- `/reconcile`: 401 without/with a wrong token; 200 report; 422 for invalid or cross-currency batches.
+- 404 / 405 routing; config validation, including invalid `retry` options and a non-function `onEvent` rejected at startup.
+- `onEvent` fires exactly once with `{ code, eventId, status }` for `unrecoverable`, `internal_error`, and `upstream_failure`, containing no amounts, payload, secrets, or error text. A throwing `onEvent` doesn't change the response. Non-recorder errors map to 500, not 502.
+- 413: an early `Content-Length` rejection without reading the body, and a streaming over-cap rejection; both received by the client.
+
+---
+
 ## Open questions (resolve by updating this spec before implementing)
+
+- Should webhooks carry a signed timestamp (e.g. `X-Webhook-Timestamp` included in the HMAC) with a tolerance window to reject captured-and-replayed requests? v1: no. A replayed `eventId` is answered from the store, but after a restart the in-memory store is empty (§2).
+- Should a replayed `eventId` with a *different* payload be rejected (payload fingerprint)? v1: no (same as the §2 question).
 
 - Should `executeWithRetry` retry network errors with no status code (e.g. `ECONNRESET`)? v1: no.
 - Should `IdempotencyStore` detect a reused key with a different request payload (fingerprint → 422)? v1: no.

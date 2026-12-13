@@ -88,3 +88,27 @@ export interface IdempotencyRecord<T> {
   /** Epoch ms from the injected clock. */
   updatedAt: number;
 }
+
+/** A processed payment as handed to the upstream recorder (spec §5). */
+export interface RecordedPayment {
+  eventId: string;
+  transactionId: string;
+  currency: string;
+  totalCents: number;
+  platformFeeCents: number;
+  merchantNetCents: number;
+}
+
+/**
+ * Side-effecting upstream write (ledger/gateway). Implementations MUST forward
+ * `idempotencyKey` upstream so retries cannot double-record (spec §2 rule 3a).
+ */
+export interface PaymentRecorder {
+  recordPayment(payment: RecordedPayment, idempotencyKey: string): Promise<{ recordId: string }>;
+}
+
+/** 200 response body for POST /webhooks/payment (spec §5). */
+export interface WebhookResult extends RecordedPayment {
+  platformFeeBps: number;
+  recordId: string;
+}
