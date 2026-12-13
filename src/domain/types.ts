@@ -12,6 +12,41 @@ export interface FeeSplit {
   merchantNetCents: number;
 }
 
+/** One transaction as recorded by the ledger or the payment gateway (spec §4). */
+export interface TransactionRecord {
+  transactionId: string;
+  /** Safe integer, minor units. Negative allowed (e.g. refunds). */
+  amountCents: number;
+  /** ISO 4217 code, 3 uppercase letters, e.g. "USD". */
+  currency: string;
+}
+
+export type ReconciliationStatus = 'MATCHED' | 'DISCREPANCY' | 'MISSING_IN_GATEWAY' | 'MISSING_IN_LEDGER';
+
+export type DiscrepancyReason = 'AMOUNT_MISMATCH' | 'CURRENCY_MISMATCH';
+
+export interface ReconciliationItem {
+  transactionId: string;
+  status: ReconciliationStatus;
+  /** Set whenever the id is in the ledger. */
+  ledgerAmountCents?: number;
+  /** Set whenever the id is in the gateway. */
+  gatewayAmountCents?: number;
+  /** gatewayAmountCents - ledgerAmountCents; only for AMOUNT_MISMATCH. */
+  differenceCents?: number;
+  /** Only for DISCREPANCY. */
+  reason?: DiscrepancyReason;
+}
+
+export interface ReconciliationReport {
+  /** Sorted by transactionId in UTF-16 code-unit order. */
+  items: ReconciliationItem[];
+  /** All four statuses present; counts sum to the number of distinct ids. */
+  summary: Record<ReconciliationStatus, number>;
+  /** Integer sums of every record in each batch (single-currency batches only). */
+  totals: { ledgerCents: number; gatewayCents: number };
+}
+
 /** An error carrying an HTTP status code (spec §3). */
 export interface HttpError extends Error {
   statusCode: number;

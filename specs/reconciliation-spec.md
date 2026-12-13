@@ -251,22 +251,46 @@ export function reconcileBatches(ledger: TransactionRecord[], gateway: Transacti
 3. Join by `transactionId`:
    - In both, same `amountCents` and `currency` → **MATCHED**.
    - In both, same currency, different amount → **DISCREPANCY**, `reason: 'AMOUNT_MISMATCH'`, with `differenceCents`.
-   - In both, different currency → **DISCREPANCY**, `reason: 'CURRENCY_MISMATCH'`, no `differenceCents`.
+   - In both, different currency → **DISCREPANCY**, `reason: 'CURRENCY_MISMATCH'`, no `differenceCents`. **Unreachable in v1**: rule 12 requires a single currency across both batches, so a cross-batch currency difference throws before classification. The reason and branch are kept for when multi-currency batches are supported.
    - Ledger only → **MISSING_IN_GATEWAY**.
    - Gateway only → **MISSING_IN_LEDGER**.
 4. `items` sorted by `transactionId` ascending (deterministic output regardless of input order).
 5. `summary` contains all four statuses (zero when absent); counts sum to the number of distinct ids.
-6. `totals` are integer sums of each batch; if a batch contains more than one currency, throw rather than summing across currencies.
+6. `totals` are integer sums of each batch; if a batch contains more than one currency, or the two batches use different currencies, throw rather than summing or comparing across currencies (rule 12).
 7. Pure function: inputs are not mutated.
+8. **Validation details** (refines rule 1):
+   - Order: every ledger record in array order, then every gateway record in array order; for each record, field validation, then the duplicate check. The first failure in that order is the one thrown, so errors are deterministic.
+   - Fields are read once, guarded: if reading any field throws (a throwing getter, a revoked `Proxy`), throw `TypeError` naming `${batch}[${index}]`; the getter's exception is discarded.
+   - A record that is not a non-null object, or a field of the wrong JS type (`transactionId`/`currency` not a string, `amountCents` not a number) → `TypeError`. A field of the right type with an invalid value → `RangeError`: `transactionId` empty or whitespace-only, `amountCents` not a safe integer (`1.5`, `NaN`, `±Infinity`, > `MAX_SAFE_INTEGER`), `currency` not matching `/^[A-Z]{3}$/`. Negative amounts are valid (e.g. refunds). The batch arguments must be arrays (`TypeError`).
+   - Messages name the batch (`ledger`/`gateway`), the field, and the `transactionId` formatted per rule 13. If the `transactionId` itself is invalid, they name the record's index instead. They never echo amounts or currencies.
+   - IDs are compared exactly: case-sensitive and not trimmed. `"tx_1"` and `"tx_1 "` are different IDs.
+9. **Integer-only arithmetic**: `differenceCents` and both `totals` are computed with `BigInt`. If a result is not a safe integer, throw `RangeError` naming the field (e.g. `totals.ledgerCents`, or `differenceCents` with the `transactionId`) rather than returning a rounded value.
+10. **Item fields**: `ledgerAmountCents` is set whenever the ID is in the ledger, and `gatewayAmountCents` whenever it is in the gateway (including MATCHED and both DISCREPANCY reasons). `differenceCents` and `reason` are set only for DISCREPANCY as in rule 3. `-0` amounts are normalized to `0` in all outputs (and `-0` equals `0` for matching).
+11. **Ordering**: `items` are sorted by `transactionId` in UTF-16 code-unit order (plain `<` comparison), never `localeCompare`, so output does not depend on the runtime's locale.
+12. **Single shared currency; totals**: after both batches are validated (rule 8) and before classification:
+   1. Each batch must be single-currency (ledger checked first); otherwise `Error` naming the batch.
+   2. If both batches are non-empty, their currencies must be equal; otherwise `Error` stating that the ledger and gateway batches use different currencies. These messages echo no amounts and no currency codes.
+
+   This guarantees `totals.ledgerCents` and `totals.gatewayCents` are always in the same currency and directly comparable. Each batch's total covers every record in that batch (matched or not). An empty batch totals `0` and imposes no currency. To reconcile several currencies, call `reconcileBatches` once per currency.
+13. **ID formatting in error messages** (PCI): a `transactionId` is formatted for messages by a single helper. It applies these steps in this order:
+   1. **Mask** every maximal run of 13 or more digits, optionally separated by single spaces or hyphens (e.g. `4111111111111111`, `4111 1111 1111 1111`, `4111-1111-1111-1111`), to `****` followed by its last 4 digits. This covers 13–19-digit card numbers, including card numbers that land in an ID column of a shifted CSV. Longer runs are masked too, since they may contain a card number.
+   2. **Truncate** to at most 64 UTF-16 code units, followed by `…`, without splitting a surrogate pair. Masking happens first, so truncation can never expose a partial card number.
+   3. **Quote** with `JSON.stringify`, so control characters are escaped.
+
+   IDs in the returned report are never altered; this applies only to error messages.
 
 ### Required tests
 
 - All matched; empty batches (both empty → empty report, zero summary).
 - One of each status in a single run, verifying `differenceCents` sign (gateway − ledger).
-- Currency mismatch classified as DISCREPANCY without `differenceCents`.
+- Batches in different currencies throw (rule 12); same-currency non-USD batches reconcile; an empty batch imposes no currency.
 - Duplicate id in ledger and in gateway each throw.
+- Card-number-like IDs are masked to their last 4 digits, and long IDs are truncated in error messages (rule 13).
+- A throwing getter or revoked `Proxy` record → `TypeError` naming `${batch}[${index}]`.
 - Output order independent of input order; inputs unmutated.
 - Invalid amounts (`1.5`, `NaN`) rejected.
+- Totals and differences near `MAX_SAFE_INTEGER` are exact, and overflow throws (rule 9).
+- Mixed-currency batch throws; sorting is code-unit order (rule 11).
 
 ---
 
@@ -275,3 +299,4 @@ export function reconcileBatches(ledger: TransactionRecord[], gateway: Transacti
 - Should `executeWithRetry` retry network errors with no status code (e.g. `ECONNRESET`)? v1: no.
 - Should `IdempotencyStore` detect a reused key with a different request payload (fingerprint → 422)? v1: no.
 - Should `Retry-After` headers on 429/503 override computed backoff? v1: no.
+- Should `TransactionRecord` carry a transaction status (e.g. `SUCCEEDED`/`REFUNDED`/`VOIDED`) so that a status mismatch between ledger and gateway is a third DISCREPANCY reason (`STATUS_MISMATCH`)? v1: no. Records have no status field, so only amount and currency are compared. Adding it requires defining the status values and how each pairing classifies.
