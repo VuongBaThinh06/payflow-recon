@@ -157,21 +157,25 @@ export interface HttpError extends Error {
 }
 
 export interface RetryOptions {
-  maxAttempts?: number;   // total attempts including the first; default 4, must be >= 1
+  idempotencyKey: string; // REQUIRED, non-empty; forwarded to fn on every attempt
+  maxAttempts?: number;   // total attempts including the first; default 4, must be 1..20
   baseDelayMs?: number;   // default 100
-  maxDelayMs?: number;    // default 5000
+  maxDelayMs?: number;    // default 5000, must be <= 2_147_483_647 (Node setTimeout limit)
   random?: () => number;  // [0, 1), default Math.random — injectable for tests
   sleep?: (ms: number) => Promise<void>; // default setTimeout-based — injectable for tests
 }
 
-export const RETRYABLE_STATUS_CODES: ReadonlySet<number>; // {429, 502, 503, 504}
+export const RETRYABLE_STATUS_CODES: ReadonlySet<number>; // {429, 502, 503, 504}, immutable at runtime
 
-export function executeWithRetry<T>(fn: (attempt: number) => Promise<T>, options?: RetryOptions): Promise<T>;
+export function executeWithRetry<T>(
+  fn: (attempt: number, idempotencyKey: string) => Promise<T>,
+  options: RetryOptions,
+): Promise<T>;
 ```
 
 ### Behavior
 
-1. Call `fn(attempt)` with `attempt` starting at 1.
+1. Call `fn(attempt, idempotencyKey)` with `attempt` starting at 1 and the exact `options.idempotencyKey` string (not trimmed or altered) on **every** attempt. `fn` must send that key to the upstream's idempotency mechanism (e.g. an `Idempotency-Key` header) on each side-effecting call, so a retry after a 502/503/504 that the upstream actually processed is deduplicated instead of charging again. Making the key a required option, not a convention, means a retry cannot be configured without one.
 2. On success, return the result immediately.
 3. On error, classify by `error.statusCode`:
    - **Retryable**: `429`, `502`, `503`, `504` → retry if attempts remain.
@@ -183,7 +187,14 @@ export function executeWithRetry<T>(fn: (attempt: number) => Promise<T>, options
    (Delays are durations, not money — float `random()` is permitted here.)
 5. When `maxAttempts` is exhausted, rethrow the **last** error unchanged.
 6. Validate options: `maxAttempts` integer ≥ 1, delays non-negative integers; otherwise `RangeError`.
-7. Never log request bodies, headers, or credentials.
+   - All three must be safe integers (`Number.isSafeInteger`). Upper bounds: `maxAttempts <= 20` (prevents unbounded retry storms against a rate-limiting upstream) and `maxDelayMs <= 2_147_483_647` (Node's `setTimeout` maximum; larger values fire after ~1 ms). `random` and `sleep`, if given, must be functions; otherwise `TypeError`. `options` and `idempotencyKey` are required: a missing `options`, or an `idempotencyKey` that is not a string or is empty/whitespace, is a `TypeError`. Validation happens before the first call to `fn`, so an invalid option never runs `fn`. Messages name the option only and never echo values (in particular, never the key).
+7. Never log request bodies, headers, or credentials. (The executor does not log at all.)
+8. **Classification details**: `statusCode` counts only if the thrown value is a non-null object whose `statusCode` is an integer (`Number.isInteger`). A string such as `"503"`, a non-integer, or a thrown primitive counts as "no numeric `statusCode`" and is not retried. If reading `statusCode` itself throws (a throwing getter, a revoked `Proxy`), the error is treated as having no status: it is rethrown unchanged and not retried; the getter's exception is discarded.
+   - Classification uses a private set. `RETRYABLE_STATUS_CODES` is an immutable, informational copy: its `add`/`delete`/`clear` throw `TypeError`, and no mutation of it (even via `Set.prototype` methods) can change what is retried.
+9. **Injected dependency misbehavior**:
+   - If `random()` returns a value that is not a finite number in `[0, 1)`, throw `RangeError` (naming `random`) instead of sleeping, with `cause` set to the upstream error that triggered the retry (the same error the caller would otherwise have received). This is a misconfiguration, and failing loudly beats sleeping for `NaN`, negative, or over-cap durations. `fn` is not called again.
+   - If `sleep` rejects, that rejection propagates unchanged and `fn` is not called again.
+10. **Idempotency**: `executeWithRetry` re-runs `fn`, always with the same `idempotencyKey` (rule 1). The executor guarantees the key reaches `fn`; `fn` remains responsible for sending it upstream (see §2 rule 3a). When composed with `IdempotencyStore`, use the store's key as `idempotencyKey`.
 
 ### Required tests (use injected `sleep`/`random`, no real timers)
 
@@ -194,6 +205,11 @@ export function executeWithRetry<T>(fn: (attempt: number) => Promise<T>, options
 - 500 and status-less errors → not retried.
 - Exhaustion: always 504 with `maxAttempts: 3` → 3 calls, last error rethrown.
 - Backoff math: with `random = () => 0.5`, base 100 → sleeps 50, 100, 200; capped by `maxDelayMs`.
+- Invalid options and misbehaving `random`/`sleep` are rejected per rules 6 and 9, including `maxAttempts > 20`, `maxDelayMs > 2_147_483_647`, and a missing/empty `idempotencyKey`.
+- `fn` receives the exact same `idempotencyKey` on every attempt.
+- A throwing `statusCode` getter → original error rethrown, not retried.
+- `RETRYABLE_STATUS_CODES` cannot be mutated, and attempts to do so don't change classification.
+- `random()` misbehavior `RangeError` carries the upstream error as `cause`.
 
 ---
 
